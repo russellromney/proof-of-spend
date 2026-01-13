@@ -1,6 +1,184 @@
 import { sqliteTable, text, integer, real, index } from "drizzle-orm/sqlite-core";
 import { sql } from "drizzle-orm";
 
+// ============================================
+// SaaS Platform Tables (Multi-tenant labeling)
+// ============================================
+
+// Organizations (tenants)
+export const orgs = sqliteTable(
+  "orgs",
+  {
+    id: text("id").primaryKey(),
+    name: text("name").notNull(),
+    slug: text("slug").notNull().unique(),
+    billingTier: text("billing_tier").default("free_beta"), // "free_beta" | "stake"
+    stakeBalanceCents: integer("stake_balance_cents").default(0),
+    storageUsedBytes: integer("storage_used_bytes").default(0),
+    createdAt: integer("created_at", { mode: "timestamp" }).default(sql`(unixepoch())`),
+  },
+  (table) => ({
+    slugIdx: index("orgs_slug_idx").on(table.slug),
+  })
+);
+
+// SaaS users (dashboard users, not verification users)
+export const saasUsers = sqliteTable(
+  "saas_users",
+  {
+    id: text("id").primaryKey(),
+    email: text("email").notNull().unique(),
+    passwordHash: text("password_hash").notNull(),
+    name: text("name"),
+    createdAt: integer("created_at", { mode: "timestamp" }).default(sql`(unixepoch())`),
+    lastLoginAt: integer("last_login_at", { mode: "timestamp" }),
+  },
+  (table) => ({
+    emailIdx: index("saas_users_email_idx").on(table.email),
+  })
+);
+
+// Org memberships (many-to-many: users <-> orgs)
+export const orgUsers = sqliteTable(
+  "org_users",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => orgs.id),
+    userId: text("user_id").notNull().references(() => saasUsers.id),
+    role: text("role").notNull().default("member"), // "owner" | "admin" | "member"
+    invitedAt: integer("invited_at", { mode: "timestamp" }).default(sql`(unixepoch())`),
+    joinedAt: integer("joined_at", { mode: "timestamp" }),
+  },
+  (table) => ({
+    orgIdx: index("org_users_org_idx").on(table.orgId),
+    userIdx: index("org_users_user_idx").on(table.userId),
+  })
+);
+
+// Projects (within orgs)
+export const projects = sqliteTable(
+  "projects",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id").notNull().references(() => orgs.id),
+    name: text("name").notNull(),
+    slug: text("slug").notNull(),
+    classificationPrompt: text("classification_prompt").notNull(),
+    labelsRequired: integer("labels_required").default(3),
+    autoDeleteAfterLabels: integer("auto_delete_after_labels", { mode: "boolean" }).default(true),
+    webhookUrl: text("webhook_url"),
+    webhookSecret: text("webhook_secret"),
+    createdAt: integer("created_at", { mode: "timestamp" }).default(sql`(unixepoch())`),
+  },
+  (table) => ({
+    orgIdx: index("projects_org_idx").on(table.orgId),
+    slugIdx: index("projects_slug_idx").on(table.orgId, table.slug),
+  })
+);
+
+// Project API keys
+export const projectApiKeys = sqliteTable(
+  "project_api_keys",
+  {
+    id: text("id").primaryKey(),
+    projectId: text("project_id").notNull().references(() => projects.id),
+    keyHash: text("key_hash").notNull(),
+    keyPrefix: text("key_prefix").notNull(), // first 8 chars for display
+    name: text("name").notNull(),
+    lastUsedAt: integer("last_used_at", { mode: "timestamp" }),
+    createdAt: integer("created_at", { mode: "timestamp" }).default(sql`(unixepoch())`),
+    revokedAt: integer("revoked_at", { mode: "timestamp" }),
+  },
+  (table) => ({
+    projectIdx: index("project_api_keys_project_idx").on(table.projectId),
+    keyHashIdx: index("project_api_keys_hash_idx").on(table.keyHash),
+  })
+);
+
+// Task pool (images to be labeled)
+export const taskPool = sqliteTable(
+  "task_pool",
+  {
+    id: text("id").primaryKey(),
+    projectId: text("project_id").notNull().references(() => projects.id),
+    contentType: text("content_type").notNull().default("image"), // "image" | "text"
+    contentUrl: text("content_url").notNull(), // R2 URL or external URL
+    contentHash: text("content_hash"), // for deduplication
+    contentSizeBytes: integer("content_size_bytes"),
+    status: text("status").notNull().default("pending"), // "pending" | "in_progress" | "labeled" | "deleted"
+    labelsCount: integer("labels_count").default(0),
+    consensusLabel: text("consensus_label"),
+    consensusConfidence: real("consensus_confidence"),
+    createdAt: integer("created_at", { mode: "timestamp" }).default(sql`(unixepoch())`),
+    labeledAt: integer("labeled_at", { mode: "timestamp" }),
+    deletedAt: integer("deleted_at", { mode: "timestamp" }),
+  },
+  (table) => ({
+    projectIdx: index("task_pool_project_idx").on(table.projectId),
+    statusIdx: index("task_pool_status_idx").on(table.status),
+    hashIdx: index("task_pool_hash_idx").on(table.contentHash),
+  })
+);
+
+// Labels (individual classifications)
+export const poolLabels = sqliteTable(
+  "pool_labels",
+  {
+    id: text("id").primaryKey(),
+    taskId: text("task_id").notNull().references(() => taskPool.id),
+    labelValue: text("label_value").notNull(),
+    provider: text("provider"), // "openai" | "anthropic" | "google"
+    tokenCostCents: real("token_cost_cents"),
+    verificationProofHash: text("verification_proof_hash"),
+    createdAt: integer("created_at", { mode: "timestamp" }).default(sql`(unixepoch())`),
+  },
+  (table) => ({
+    taskIdx: index("pool_labels_task_idx").on(table.taskId),
+  })
+);
+
+// Webhook delivery log
+export const webhooksLog = sqliteTable(
+  "webhooks_log",
+  {
+    id: text("id").primaryKey(),
+    projectId: text("project_id").notNull().references(() => projects.id),
+    taskId: text("task_id").references(() => taskPool.id),
+    eventType: text("event_type").notNull(), // "task.labeled" | "task.deleted"
+    payload: text("payload").notNull(), // JSON
+    statusCode: integer("status_code"),
+    attempts: integer("attempts").default(0),
+    nextRetryAt: integer("next_retry_at", { mode: "timestamp" }),
+    deliveredAt: integer("delivered_at", { mode: "timestamp" }),
+    createdAt: integer("created_at", { mode: "timestamp" }).default(sql`(unixepoch())`),
+  },
+  (table) => ({
+    projectIdx: index("webhooks_log_project_idx").on(table.projectId),
+    taskIdx: index("webhooks_log_task_idx").on(table.taskId),
+    retryIdx: index("webhooks_log_retry_idx").on(table.nextRetryAt),
+  })
+);
+
+// SaaS sessions (for dashboard auth)
+export const saasSessions = sqliteTable(
+  "saas_sessions",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id").notNull().references(() => saasUsers.id),
+    tokenHash: text("token_hash").notNull().unique(),
+    expiresAt: integer("expires_at", { mode: "timestamp" }).notNull(),
+    createdAt: integer("created_at", { mode: "timestamp" }).default(sql`(unixepoch())`),
+  },
+  (table) => ({
+    userIdx: index("saas_sessions_user_idx").on(table.userId),
+    tokenIdx: index("saas_sessions_token_idx").on(table.tokenHash),
+  })
+);
+
+// ============================================
+// Original Proof-of-Spend Tables
+// ============================================
+
 // Users who have verified through proof-of-spend
 export const users = sqliteTable(
   "users",

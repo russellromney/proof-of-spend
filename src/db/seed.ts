@@ -1,6 +1,7 @@
 import { db } from "./index";
-import { annotationTasks } from "./schema";
+import { annotationTasks, saasUsers, orgs, orgUsers } from "./schema";
 import { nanoid } from "nanoid";
+import * as bcrypt from "bcryptjs";
 
 const SEED_TASKS = [
   // Sentiment Classification - Test Tasks (isTestTask: true)
@@ -177,9 +178,10 @@ const SEED_TASKS = [
 ];
 
 async function seed() {
-  console.log("🌱 Seeding annotation tasks...");
+  console.log("🌱 Seeding database...");
 
   try {
+    // Seed annotation tasks
     for (const task of SEED_TASKS) {
       await db.insert(annotationTasks).values({
         id: nanoid(),
@@ -191,8 +193,37 @@ async function seed() {
         isTestTask: task.isTestTask,
       });
     }
-
     console.log(`✓ Seeded ${SEED_TASKS.length} annotation tasks`);
+
+    // Seed default dev user
+    const userId = nanoid();
+    const orgId = nanoid();
+    const orgUserId = nanoid();
+    const passwordHash = await bcrypt.hash("test", 12);
+
+    await db.insert(saasUsers).values({
+      id: userId,
+      email: "russellromney@gmail.com",
+      passwordHash,
+      name: "Russell Romney",
+    });
+
+    await db.insert(orgs).values({
+      id: orgId,
+      name: "Dev Org",
+      slug: "dev-org",
+    });
+
+    await db.insert(orgUsers).values({
+      id: orgUserId,
+      orgId,
+      userId,
+      role: "owner",
+      joinedAt: new Date(),
+    });
+
+    console.log("✓ Seeded default user: russellromney@gmail.com / test");
+
     process.exit(0);
   } catch (error) {
     console.error("✗ Seeding failed:", error);
